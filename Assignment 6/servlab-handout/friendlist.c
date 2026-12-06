@@ -21,6 +21,11 @@ static void serve_request(int fd, const char *uri, dictionary_t *query);
 static void serve_friends(int fd, dictionary_t *query);
 static void serve_befriend(int fd, dictionary_t *query);
 static void serve_unfriend(int fd, dictionary_t *query);
+static void serve_introduce(int fd, dictionary_t *query);
+
+static char *read_response_body(rio_t *rp, dictionary_t *headers);
+static int fetch_remote_friends(char *host, char *port, const char *friend_name,
+                                char ***friends_out);
 
 static void free_friend_set(void *set);
 static dictionary_t *get_or_create_friends(const char *user);
@@ -348,6 +353,164 @@ static void serve_unfriend(int fd, dictionary_t *query) {
 }
 
 /*
+ * read_response_body - read HTTP response body using Content-Length or until EOF
+ */
+static char *read_response_body(rio_t *rp, dictionary_t *headers) {
+  char *len_str = dictionary_get(headers, "Content-Length");
+  char *body;
+
+  if (len_str) {
+    char *endptr;
+    long len = strtol(len_str, &endptr, 10);
+    if (len_str[0] == '\0' || *endptr != '\0' || len < 0)
+      return NULL;
+
+    body = malloc((size_t)len + 1);
+    if (!body)
+      return NULL;
+
+    if (len > 0 && rio_readnb(rp, body, (size_t)len) != (ssize_t)len) {
+      free(body);
+      return NULL;
+    }
+    body[len] = '\0';
+    return body;
+  } else {
+    size_t cap = MAXBUF;
+    size_t total = 0;
+    ssize_t n;
+
+    body = malloc(cap);
+    if (!body)
+      return NULL;
+
+    while ((n = rio_readnb(rp, body + total, cap - total - 1)) > 0) {
+      total += (size_t)n;
+      if (cap - total - 1 == 0) {
+        size_t new_cap = cap * 2;
+        char *new_body = realloc(body, new_cap);
+        if (!new_body) {
+          free(body);
+          return NULL;
+        }
+        body = new_body;
+        cap = new_cap;
+      }
+    }
+
+    if (n < 0) {
+      free(body);
+      return NULL;
+    }
+    body[total] = '\0';
+    return body;
+  }
+}
+
+/*
+ * fetch_remote_friends - query host:port for friend_name's friends list
+ */
+static int fetch_remote_friends(char *host, char *port, const char *friend_name,
+                                char ***friends_out) {
+  int clientfd;
+  char *encoded_friend, *req, *body;
+  char buf[MAXLINE], *version, *status, *desc;
+  dictionary_t *resp_headers;
+  rio_t rio;
+  int ok;
+
+  encoded_friend = query_encode(friend_name);
+  req = append_strings("GET /friends?user=", encoded_friend, " HTTP/1.0\r\n",
+                       "Host: ", host, ":", port, "\r\n",
+                       "Connection: close\r\n\r\n",
+                       NULL);
+  free(encoded_friend);
+
+  clientfd = open_clientfd(host, port);
+  if (clientfd < 0) {
+    free(req);
+    return 0;
+  }
+
+  if (rio_writen(clientfd, req, strlen(req)) < 0) {
+    free(req);
+    Close(clientfd);
+    return 0;
+  }
+  free(req);
+
+  Rio_readinitb(&rio, clientfd);
+  if (rio_readlineb(&rio, buf, MAXLINE) <= 0) {
+    Close(clientfd);
+    return 0;
+  }
+
+  if (!parse_status_line(buf, &version, &status, &desc)) {
+    Close(clientfd);
+    return 0;
+  }
+  ok = !strcmp(status, "200");
+  free(version);
+  free(status);
+  free(desc);
+  if (!ok) {
+    Close(clientfd);
+    return 0;
+  }
+
+  resp_headers = read_requesthdrs(&rio);
+  if (!resp_headers) {
+    Close(clientfd);
+    return 0;
+  }
+
+  body = read_response_body(&rio, resp_headers);
+  free_dictionary(resp_headers);
+  Close(clientfd);
+
+  if (!body)
+    return 0;
+
+  *friends_out = split_string(body, '\n');
+  free(body);
+  return 1;
+}
+
+/*
+ * serve_introduce - import friend and friend's friends from host:port for user
+ */
+static void serve_introduce(int fd, dictionary_t *query) {
+  char *user = dictionary_get(query, "user");
+  char *friend_name = dictionary_get(query, "friend");
+  char *host = dictionary_get(query, "host");
+  char *port = dictionary_get(query, "port");
+  char **remote_friends;
+  char *body;
+  int i;
+
+  if (!user || !friend_name || !host || !port) {
+    clienterror(fd, "introduce", "400", "Bad Request",
+                "Missing required parameter");
+    return;
+  }
+
+  if (!fetch_remote_friends(host, port, friend_name, &remote_friends)) {
+    clienterror(fd, host, "502", "Bad Gateway",
+                "Friendlist could not contact remote server");
+    return;
+  }
+
+  add_friend_pair(user, friend_name);
+  for (i = 0; remote_friends[i] != NULL; i++)
+    add_friend_pair(user, remote_friends[i]);
+  free_string_array(remote_friends);
+
+  body = format_friends(user);
+  send_text_response(fd, body);
+  free(body);
+}
+
+/*
  * serve_request - dispatch query to the requested endpoint
  */
 static void serve_request(int fd, const char *uri, dictionary_t *query) {
@@ -357,6 +520,8 @@ static void serve_request(int fd, const char *uri, dictionary_t *query) {
     serve_befriend(fd, query);
   } else if (uri_path_is(uri, "/unfriend")) {
     serve_unfriend(fd, query);
+  } else if (uri_path_is(uri, "/introduce")) {
+    serve_introduce(fd, query);
   } else {
     clienterror(fd, uri, "404", "Not Found",
                 "Friendlist did not recognize the endpoint");
