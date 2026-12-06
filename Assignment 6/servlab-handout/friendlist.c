@@ -1,4 +1,7 @@
 /*
+ * Ryan Hoo
+ * u1511875
+ *
  * friendlist.c - A concurrent web-based friend-graph manager.
  *
  * Based on:
