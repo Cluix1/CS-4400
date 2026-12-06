@@ -12,6 +12,7 @@
 #include "dictionary.h"
 #include "more_string.h"
 
+static void *handle_client(void *vargp);
 static void doit(int fd);
 static dictionary_t *read_requesthdrs(rio_t *rp);
 static int read_postquery(rio_t *rp, dictionary_t *headers, dictionary_t *d);
@@ -38,12 +39,13 @@ static void send_text_response(int fd, const char *body);
 
 /* Maps each user name to a dictionary representing its set of friends. */
 static dictionary_t *friends_table;
+static pthread_mutex_t friends_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int main(int argc, char **argv) {
   int listenfd, connfd;
-  char hostname[MAXLINE], port[MAXLINE];
   socklen_t clientlen;
   struct sockaddr_storage clientaddr;
+  pthread_t tid;
 
   /* Check command line args */
   if (argc != 2) {
@@ -67,12 +69,28 @@ int main(int argc, char **argv) {
     clientlen = sizeof(clientaddr);
     connfd = Accept(listenfd, (SA *)&clientaddr, &clientlen);
     if (connfd >= 0) {
-      Getnameinfo((SA *) &clientaddr, clientlen, hostname, MAXLINE, 
-                  port, MAXLINE, 0);
-      doit(connfd);
-      Close(connfd);
+      int *connfdp = malloc(sizeof(int));
+      if (!connfdp) {
+        Close(connfd);
+        continue;
+      }
+      *connfdp = connfd;
+      Pthread_create(&tid, NULL, handle_client, connfdp);
     }
   }
+}
+
+/*
+ * handle_client - serve a single client connection in a detached thread
+ */
+static void *handle_client(void *vargp) {
+  int connfd = *((int *)vargp);
+
+  free(vargp);
+  Pthread_detach(Pthread_self());
+  doit(connfd);
+  Close(connfd);
+  return NULL;
 }
 
 /*
@@ -295,7 +313,10 @@ static void serve_friends(int fd, dictionary_t *query) {
     return;
   }
 
+  pthread_mutex_lock(&friends_lock);
   body = format_friends(user);
+  pthread_mutex_unlock(&friends_lock);
+
   send_text_response(fd, body);
   free(body);
 }
@@ -317,11 +338,14 @@ static void serve_befriend(int fd, dictionary_t *query) {
   }
 
   friends = split_string(friends_arg, '\n');
+
+  pthread_mutex_lock(&friends_lock);
   for (i = 0; friends[i] != NULL; i++)
     add_friend_pair(user, friends[i]);
-  free_string_array(friends);
-
   body = format_friends(user);
+  pthread_mutex_unlock(&friends_lock);
+
+  free_string_array(friends);
   send_text_response(fd, body);
   free(body);
 }
@@ -343,11 +367,14 @@ static void serve_unfriend(int fd, dictionary_t *query) {
   }
 
   friends = split_string(friends_arg, '\n');
+
+  pthread_mutex_lock(&friends_lock);
   for (i = 0; friends[i] != NULL; i++)
     remove_friend_pair(user, friends[i]);
-  free_string_array(friends);
-
   body = format_friends(user);
+  pthread_mutex_unlock(&friends_lock);
+
+  free_string_array(friends);
   send_text_response(fd, body);
   free(body);
 }
@@ -500,12 +527,15 @@ static void serve_introduce(int fd, dictionary_t *query) {
     return;
   }
 
+  /* Update the friend table only after network I/O finishes to avoid deadlocks. */
+  pthread_mutex_lock(&friends_lock);
   add_friend_pair(user, friend_name);
   for (i = 0; remote_friends[i] != NULL; i++)
     add_friend_pair(user, remote_friends[i]);
-  free_string_array(remote_friends);
-
   body = format_friends(user);
+  pthread_mutex_unlock(&friends_lock);
+
+  free_string_array(remote_friends);
   send_text_response(fd, body);
   free(body);
 }
