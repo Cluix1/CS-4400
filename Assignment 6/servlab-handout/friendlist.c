@@ -35,6 +35,7 @@ static void remove_friend_pair(const char *user1, const char *user2);
 static char *format_friends(const char *user);
 static void free_string_array(char **strs);
 static int uri_path_is(const char *uri, const char *path);
+static int parse_content_length(dictionary_t *headers, long *len_out);
 static void send_text_response(int fd, const char *body);
 
 /* Maps each user name to a dictionary representing its set of friends. */
@@ -75,7 +76,12 @@ int main(int argc, char **argv) {
         continue;
       }
       *connfdp = connfd;
-      Pthread_create(&tid, NULL, handle_client, connfdp);
+      int rc = pthread_create(&tid, NULL, handle_client, connfdp);
+      if (rc != 0) {
+        posix_error(rc, "Pthread_create error");
+        free(connfdp);
+        Close(connfd);
+      }
     }
   }
 }
@@ -152,9 +158,8 @@ void doit(int fd) {
 dictionary_t *read_requesthdrs(rio_t *rp) {
   char buf[MAXLINE];
   dictionary_t *d = make_dictionary(COMPARE_CASE_INSENS, free);
-  ssize_t rc;
 
-  while ((rc = Rio_readlineb(rp, buf, MAXLINE)) > 0) {
+  while (Rio_readlineb(rp, buf, MAXLINE) > 0) {
     if (!strcmp(buf, "\r\n") || !strcmp(buf, "\n"))
       return d;
     parse_header_line(buf, d);
@@ -168,15 +173,13 @@ dictionary_t *read_requesthdrs(rio_t *rp) {
  * read_postquery - read and parse URL-encoded POST body into dest
  */
 int read_postquery(rio_t *rp, dictionary_t *headers, dictionary_t *dest) {
-  char *len_str, *type, *buffer;
+  char *type, *buffer;
   long len;
   ssize_t n;
   
-  len_str = dictionary_get(headers, "Content-Length");
-  len = (len_str ? strtol(len_str, NULL, 10) : 0);
-  if (len < 0)
+  if (!parse_content_length(headers, &len))
     return 0;
-  if (len == 0)
+  if (len <= 0)
     return 1;
 
   buffer = malloc((size_t)len + 1);
@@ -184,7 +187,7 @@ int read_postquery(rio_t *rp, dictionary_t *headers, dictionary_t *dest) {
     return 0;
 
   n = Rio_readnb(rp, buffer, (size_t)len);
-  if (n != len) {
+  if (n != (ssize_t)len) {
     free(buffer);
     return 0;
   }
@@ -301,6 +304,27 @@ static int uri_path_is(const char *uri, const char *path) {
 }
 
 /*
+ * parse_content_length - sets *len_out to -1 if absent, or parsed non-negative
+ * length; returns 0 if the Content-Length header is malformed
+ */
+static int parse_content_length(dictionary_t *headers, long *len_out) {
+  char *len_str = dictionary_get(headers, "Content-Length");
+  char *endptr;
+  long len;
+
+  if (!len_str) {
+    *len_out = -1;
+    return 1;
+  }
+  len = strtol(len_str, &endptr, 10);
+  if (len_str[0] == '\0' || *endptr != '\0' || len < 0)
+    return 0;
+
+  *len_out = len;
+  return 1;
+}
+
+/*
  * serve_friends - respond with newline-separated friends of user
  */
 static void serve_friends(int fd, dictionary_t *query) {
@@ -383,15 +407,13 @@ static void serve_unfriend(int fd, dictionary_t *query) {
  * read_response_body - read HTTP response body using Content-Length or until EOF
  */
 static char *read_response_body(rio_t *rp, dictionary_t *headers) {
-  char *len_str = dictionary_get(headers, "Content-Length");
+  long len;
   char *body;
 
-  if (len_str) {
-    char *endptr;
-    long len = strtol(len_str, &endptr, 10);
-    if (len_str[0] == '\0' || *endptr != '\0' || len < 0)
-      return NULL;
+  if (!parse_content_length(headers, &len))
+    return NULL;
 
+  if (len >= 0) {
     body = malloc((size_t)len + 1);
     if (!body)
       return NULL;
